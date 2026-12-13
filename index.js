@@ -4,7 +4,7 @@ import dotenv from 'dotenv';
 import cors from 'cors';
 import multer from 'multer';
 import { v2 as cloudinary } from 'cloudinary';
-import fs from 'fs'; 
+import fs from 'fs';
 
 dotenv.config();
 const app = express();
@@ -27,22 +27,44 @@ const upload = multer({
   dest: 'uploads/',
   limits: { fileSize: 10 * 1024 * 1024 },
   fileFilter: (req, file, cb) => {
-    // Agar file ka type 'image/' se shuru hota hai (jaise image/jpeg, image/png)
     if (file.mimetype.startsWith('image/')) {
       cb(null, true);
     } else {
-      // Agar image nahi hai, toh upload reject kar do
       cb(new Error('Only image files (JPG, PNG, WEBP) are allowed!'), false);
     }
   }
 });
 
 // 4. Database Connection
-if(process.env.MONGO_URI) {
+if (process.env.MONGO_URI) {
   mongoose.connect(process.env.MONGO_URI)
     .then(() => console.log('✅ Database Connected Successfully!'))
     .catch((err) => console.error('❌ Database Error:', err));
 }
+
+// ==========================================
+// 4.5 MONGODB SCHEMA FOR USER HISTORY
+// ==========================================
+const analysisSchema = new mongoose.Schema({
+  userId: { type: String, required: true, index: true },
+  originalImage: String,
+  editedImage: String,
+  scores: {
+    isolation: String,
+    color: String,
+    sharpness: String
+  },
+  analysis: String,
+  improvements: [
+    {
+      title: String,
+      tip: String
+    }
+  ],
+  createdAt: { type: Date, default: Date.now }
+});
+
+const Analysis = mongoose.model('Analysis', analysisSchema);
 
 // ==========================================
 // 5. MAIN ROUTE (Direct REST API Method)
@@ -76,7 +98,6 @@ app.post('/upload', upload.single('image'), async (req, res) => {
       ]
     }`;
 
-    // DIRECT API CALL TO GOOGLE (No SDK involved)
     const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.6-flash:generateContent?key=${process.env.GEMINI_API_KEY}`;
     const requestBody = {
       contents: [
@@ -102,33 +123,46 @@ app.post('/upload', upload.single('image'), async (req, res) => {
 
     const data = await apiResponse.json();
 
-    // Agar abhi bhi error aaya, toh backend logs me exact reason print hoga
     if (!apiResponse.ok) {
        console.error("❌ Google API Direct Error:", data);
        throw new Error(JSON.stringify(data));
     }
 
-    // Google API ke JSON response se text nikalna
     const text = data.candidates[0].content.parts[0].text;
     const cleanText = text.replace(/```json/g, '').replace(/```/g, '').trim();
     const feedback = JSON.parse(cleanText);
 
-    // ==========================================
-    // NAYA FEATURE: CLOUDINARY AI ENHANCEMENT
-    // ==========================================
-    // Cloudinary AI se photo ko auto-improve, sharpen aur color correct karna
+    // CLOUDINARY AI ENHANCEMENT
     const editedImageUrl = cloudinary.url(cloudinaryResult.public_id, {
       transformation: [
-        { effect: "improve" },       // AI based auto-exposure & color correction
-        { effect: "sharpen:100" },   // Sharpness badhana
-        { effect: "vibrance:30" }    // Colors ko thoda pop karna
+        { effect: "improve" },
+        { effect: "sharpen:100" },
+        { effect: "vibrance:30" }
       ]
     });
 
-    // Feedback JSON me original aur naye edited photo ka link add karna
     feedback.originalImage = cloudinaryResult.secure_url;
-    feedback.editedImage = editedImageUrl; 
+    feedback.editedImage = editedImageUrl;
+
     // ==========================================
+    // SAVE TO MONGODB (Agar user logged in hai)
+    // ==========================================
+    const userId = req.body.userId;
+    if (userId && mongoose.connection.readyState === 1) {
+      try {
+        await Analysis.create({
+          userId,
+          originalImage: feedback.originalImage,
+          editedImage: feedback.editedImage,
+          scores: feedback.scores,
+          analysis: feedback.analysis,
+          improvements: feedback.improvements
+        });
+        console.log(`💾 Saved analysis to history for user: ${userId}`);
+      } catch (dbErr) {
+        console.error("⚠️ History save failed (sending result anyway):", dbErr);
+      }
+    }
 
     console.log("✅ Analysis Complete! Sending to frontend...");
     res.json(feedback);
@@ -142,9 +176,27 @@ app.post('/upload', upload.single('image'), async (req, res) => {
     }
   }
 });
+
+// ==========================================
+// 6. USER HISTORY ROUTE
+// ==========================================
+app.get('/history/:userId', async (req, res) => {
+  try {
+    const { userId } = req.params;
+    const history = await Analysis.find({ userId })
+      .sort({ createdAt: -1 })
+      .limit(20);
+    res.json(history);
+  } catch (error) {
+    console.error("❌ History fetch error:", error);
+    res.status(500).json({ error: "Failed to fetch history" });
+  }
+});
+
 // Server ko zinda rakhne ke liye Ping route
 app.get('/ping', (req, res) => {
   res.status(200).json({ message: "Server is awake and running!" });
 });
+
 const PORT = process.env.PORT || 5000;
 app.listen(PORT, () => console.log(`🚀 Server running on port ${PORT}`));
